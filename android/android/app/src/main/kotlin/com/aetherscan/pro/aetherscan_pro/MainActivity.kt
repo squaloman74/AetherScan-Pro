@@ -50,6 +50,7 @@ class MainActivity : FlutterActivity(), SensorEventListener {
 
     // Rilevamento tocco / sfioramento intelligente (anti-falsi positivi impugnatura)
     private val gravity = FloatArray(3)
+    private var isGravityInitialized = false
     private var lastTouchTriggerTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -126,10 +127,14 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                     result.success(true)
                 }
                 "updateStaticParams" -> {
-                    val dEmf   = call.argument<Double>("emfDelta") ?: 0.0
-                    val accel  = call.argument<Double>("accel") ?: 0.0
-                    val zScore = call.argument<Double>("zScore") ?: 0.0
-                    val vol    = call.argument<Double>("volume")
+                    val dEmf    = call.argument<Double>("emfDelta") ?: 0.0
+                    val accel   = call.argument<Double>("accel") ?: 0.0
+                    val zScore  = call.argument<Double>("zScore") ?: 0.0
+                    val pitchHz = call.argument<Double>("pitchHz")
+                    val vol     = call.argument<Double>("volume")
+                    if (pitchHz != null) {
+                        staticPitchHz = pitchHz.toFloat().coerceIn(200.0f, 3000.0f)
+                    }
                     if (vol != null) {
                         masterVolume = vol.toFloat().coerceIn(0.0f, 1.0f)
                     }
@@ -139,6 +144,15 @@ class MainActivity : FlutterActivity(), SensorEventListener {
                 "stopStatic"  -> { stopRadioStatic(); result.success(true) }
                 "audioDiagnostic" -> {
                     result.success(buildDiagnostic())
+                }
+                "requestMicPermission" -> {
+                    result.success("MIC_NOT_IMPLEMENTED_ANDROID")
+                }
+                "startMic", "startRecording", "stopRecording" -> {
+                    result.success(mapOf("ok" to false, "error" to "MIC_NOT_IMPLEMENTED_ANDROID"))
+                }
+                "stopMic" -> {
+                    result.success(false)
                 }
                 "setWakeLock" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: true
@@ -218,6 +232,7 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
 
     private fun stopSensors() {
         sensorManager.unregisterListener(this)
+        isGravityInitialized = false
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -270,6 +285,15 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
                 }
             }
             Sensor.TYPE_ACCELEROMETER -> {
+                // Inizializza il vettore gravità dal primo campione reale per evitare falsi urti all'avvio
+                if (!isGravityInitialized) {
+                    gravity[0] = event.values[0]
+                    gravity[1] = event.values[1]
+                    gravity[2] = event.values[2]
+                    isGravityInitialized = true
+                    return
+                }
+
                 // Filtro passa-basso per la gravità (orientamento/movimento lento mano: alpha = 0.85)
                 val alpha = 0.85f
                 gravity[0] = alpha * gravity[0] + (1 - alpha) * event.values[0]

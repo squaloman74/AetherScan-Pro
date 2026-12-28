@@ -9,6 +9,7 @@ import CoreMotion
 
   private let channelName       = "com.aetherscan.pro/audio"
   private let sensorChannelName = "com.aetherscan.pro/sensors"
+  private let micChannelName    = "com.aetherscan.pro/mic_audio"
   private let licenseKey        = "aetherscan_pro_license"
   private let synth             = AVSpeechSynthesizer()
   private var audioPlayer       : AVAudioPlayer?
@@ -29,6 +30,21 @@ import CoreMotion
   private var lastGravityY: Double = 0.0
   private var lastGravityZ: Double = -1.0
   private var lastTouchTriggerTime: TimeInterval = 0
+
+  // Microfono reale 48 kHz mono (AVAudioEngine)
+  private let micStreamHandler  = MicAudioStreamHandler()
+  private let micQueue          = DispatchQueue(label: "com.aetherscan.pro.mic", qos: .userInitiated)
+  private var micEngine         : AVAudioEngine?
+  private var micConverter      : AVAudioConverter?
+  private var micTargetFormat   : AVAudioFormat?
+  private var isMicActive       = false
+  private var isMicRecording    = false
+  private var wavAudioFile      : AVAudioFile?
+  private var currentWavPath    : String?
+  private var recordingStartMs  : Int64 = 0
+  private var micAccumulator    = [Float]()
+  private var lastMicEmitTime   : CFTimeInterval = 0
+  private var audioObserversAdded = false
 
   private func scaledMasterGain() -> Float {
     if self.masterVolume < 0.05 { return 0.0 }
@@ -135,6 +151,11 @@ import CoreMotion
         result(true)
 
       case "speak":
+        if self.isMicActive {
+          self.log("speak bloccato: mutua esclusione mic attivo")
+          result(false)
+          return
+        }
         let args = call.arguments as? [String: Any]
         let text   = args?["text"] as? String ?? ""
         let vol    = (args?["volume"] as? Double).map { Float($0) } ?? 1.0
@@ -145,6 +166,10 @@ import CoreMotion
         result(true)
 
       case "playBeep":
+        if self.isMicActive {
+          result(false)
+          return
+        }
         let args = call.arguments as? [String: Any]
         let hz = args?["freq"] as? Int ?? 880
         let ms = args?["durationMs"] as? Int ?? 100
@@ -152,14 +177,17 @@ import CoreMotion
         result(true)
 
       case "playChime":
+        if self.isMicActive { result(false); return }
         self.playChime()
         result(true)
 
       case "playProximityAlert":
+        if self.isMicActive { result(false); return }
         self.playProximityAlert()
         result(true)
 
       case "playEmfAlert":
+        if self.isMicActive { result(false); return }
         self.playEmfAlert()
         result(true)
 
@@ -178,11 +206,41 @@ import CoreMotion
         result(self.buildDiagnostic())
 
       case "startStatic":
+        if self.isMicActive {
+          self.log("startStatic bloccato: mutua esclusione mic attivo")
+          result(false)
+          return
+        }
         if let vol = (call.arguments as? [String: Any])?["volume"] as? Double {
           self.masterVolume = Float(max(0.0, min(1.0, vol)))
         }
         self.startRadioStatic()
         result(true)
+
+      case "requestMicPermission":
+        self.requestMicPermission { status in
+          result(status)
+        }
+
+      case "startMic":
+        self.startMic { resp in
+          result(resp)
+        }
+
+      case "stopMic":
+        self.stopMic { ok in
+          result(ok)
+        }
+
+      case "startRecording":
+        self.startWavRecording { resp in
+          result(resp)
+        }
+
+      case "stopRecording":
+        self.stopWavRecording { resp in
+          result(resp)
+        }
 
       case "stopStatic":
         self.stopRadioStatic()
@@ -229,6 +287,10 @@ import CoreMotion
     // ── EventChannel (sensori) ──
     let sensorCh = FlutterEventChannel(name: sensorChannelName, binaryMessenger: vc.binaryMessenger)
     sensorCh.setStreamHandler(self)
+
+    // ── EventChannel (microfono 48 kHz mono) ──
+    let micCh = FlutterEventChannel(name: micChannelName, binaryMessenger: vc.binaryMessenger)
+    micCh.setStreamHandler(micStreamHandler)
   }
 
   // ──────────────────────────────────────────────────────────────────
@@ -660,5 +722,400 @@ EMF baseline: \(String(format: "%.1f", emfBaseline)) uT
   private func le16(_ v: Int) -> [UInt8] {
     withUnsafeBytes(of: UInt16(v).littleEndian) { Array($0) }
   }
+
+  // ──────────────────────────────────────────────────────────────────
+  // Microfono Reale 48 kHz Mono + REC WAV PCM16 Locale (Fase 2)
+  // ──────────────────────────────────────────────────────────────────
+  private func currentMicPermissionString() -> String {
+    switch AVAudioSession.sharedInstance().recordPermission {
+    case .granted: return "granted"
+    case .denied: return "denied"
+    case .undetermined: return "undetermined"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func requestMicPermission(completion: @escaping (String) -> Void) {
+    let session = AVAudioSession.sharedInstance()
+    switch session.recordPermission {
+    case .granted:
+      completion("granted")
+    case .denied:
+      completion("denied")
+    case .undetermined:
+      session.requestRecordPermission { granted in
+        DispatchQueue.main.async {
+          completion(granted ? "granted" : "denied")
+        }
+      }
+    @unknown default:
+      completion("denied")
+    }
+  }
+
+  private func registerAudioObserversIfNeeded() {
+    guard !audioObserversAdded else { return }
+    audioObserversAdded = true
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleAudioInterruption(_:)),
+      name: AVAudioSession.interruptionNotification,
+      object: nil
+    )
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleAudioRouteChange(_:)),
+      name: AVAudioSession.routeChangeNotification,
+      object: nil
+    )
+  }
+
+  @objc private func handleAudioInterruption(_ notification: Notification) {
+    guard isMicActive else { return }
+    guard let info = notification.userInfo,
+          let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+          let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+    if type == .began {
+      log("AVAudioSession interruption began -> arresto pulito microfono/REC")
+      stopMic { _ in
+        DispatchQueue.main.async {
+          self.micStreamHandler.send(["type": "mic_state", "state": "interrupted"])
+        }
+      }
+    }
+  }
+
+  @objc private func handleAudioRouteChange(_ notification: Notification) {
+    guard isMicActive else { return }
+    guard let info = notification.userInfo,
+          let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+          let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal) else { return }
+    if reason == .oldDeviceUnavailable {
+      log("AVAudioSession route changed (oldDeviceUnavailable) -> arresto pulito microfono")
+      stopMic { _ in
+        DispatchQueue.main.async {
+          self.micStreamHandler.send(["type": "mic_state", "state": "stopped"])
+        }
+      }
+    }
+  }
+
+  private func startMic(completion: @escaping ([String: Any]) -> Void) {
+    if isStaticPlaying {
+      completion(["ok": false, "error": "SWEEP_ACTIVE"])
+      return
+    }
+    if isMicActive {
+      completion(["ok": true, "sampleRate": 48000, "channels": 1, "sessionMode": "measurement"])
+      return
+    }
+
+    let proceedStart: () -> Void = { [weak self] in
+      guard let self = self else { return }
+      self.registerAudioObserversIfNeeded()
+      let session = AVAudioSession.sharedInstance()
+      do {
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+        try session.setPreferredSampleRate(48000.0)
+        try session.setActive(true)
+      } catch {
+        self.log("startMic AVAudioSession error: \(error.localizedDescription)")
+        completion(["ok": false, "error": "AUDIO_SESSION_ERROR"])
+        return
+      }
+
+      let engine = AVAudioEngine()
+      let inputNode = engine.inputNode
+      let hwFormat = inputNode.outputFormat(forBus: 0)
+      guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .defaultToSpeaker])
+        completion(["ok": false, "error": "NO_INPUT"])
+        return
+      }
+
+      guard let targetFmt = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 48000.0,
+        channels: 1,
+        interleaved: false
+      ) else {
+        completion(["ok": false, "error": "FORMAT_ERROR"])
+        return
+      }
+
+      let converter = AVAudioConverter(from: hwFormat, to: targetFmt)
+      guard let conv = converter else {
+        completion(["ok": false, "error": "CONVERTER_ERROR"])
+        return
+      }
+
+      self.micQueue.async {
+        self.micAccumulator.removeAll(keepingCapacity: true)
+        self.lastMicEmitTime = 0
+        self.micTargetFormat = targetFmt
+        self.micConverter = conv
+      }
+
+      inputNode.removeTap(onBus: 0)
+      inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+        guard let self = self else { return }
+        self.micQueue.async {
+          self.processMicInputBuffer(buffer, targetFormat: targetFmt, converter: conv)
+        }
+      }
+
+      do {
+        engine.prepare()
+        try engine.start()
+        self.micEngine = engine
+        self.isMicActive = true
+        self.log("startMic OK: hwRate=\(hwFormat.sampleRate) -> target=48000Hz mono, mode=.measurement")
+        DispatchQueue.main.async {
+          self.micStreamHandler.send(["type": "mic_state", "state": "active", "sessionMode": "measurement"])
+        }
+        completion(["ok": true, "sampleRate": 48000, "channels": 1, "sessionMode": "measurement"])
+      } catch {
+        inputNode.removeTap(onBus: 0)
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .defaultToSpeaker])
+        self.log("startMic engine.start error: \(error.localizedDescription)")
+        completion(["ok": false, "error": "ENGINE_START_ERROR"])
+      }
+    }
+
+    switch AVAudioSession.sharedInstance().recordPermission {
+    case .granted:
+      proceedStart()
+    case .denied:
+      micStreamHandler.send(["type": "mic_state", "state": "denied"])
+      completion(["ok": false, "error": "PERMISSION_DENIED"])
+    case .undetermined:
+      AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        DispatchQueue.main.async {
+          if granted {
+            proceedStart()
+          } else {
+            self.micStreamHandler.send(["type": "mic_state", "state": "denied"])
+            completion(["ok": false, "error": "PERMISSION_DENIED"])
+          }
+        }
+      }
+    @unknown default:
+      completion(["ok": false, "error": "PERMISSION_DENIED"])
+    }
+  }
+
+  private func processMicInputBuffer(
+    _ inputBuffer: AVAudioPCMBuffer,
+    targetFormat: AVAudioFormat,
+    converter: AVAudioConverter
+  ) {
+    guard isMicActive else { return }
+
+    let pcm48k: AVAudioPCMBuffer
+    if inputBuffer.format.sampleRate == 48000.0 &&
+       inputBuffer.format.channelCount == 1 &&
+       inputBuffer.format.commonFormat == .pcmFormatFloat32 {
+      pcm48k = inputBuffer
+    } else {
+      let ratio = 48000.0 / inputBuffer.format.sampleRate
+      let outCap = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
+      guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
+      var consumed = false
+      var convErr: NSError?
+      let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+        if consumed {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        consumed = true
+        outStatus.pointee = .haveData
+        return inputBuffer
+      }
+      if status == .error || convErr != nil || outBuf.frameLength == 0 {
+        return
+      }
+      pcm48k = outBuf
+    }
+
+    // Scrittura streaming WAV PCM16 se REC attivo
+    if isMicRecording, let wav = wavAudioFile {
+      try? wav.write(from: pcm48k)
+    }
+
+    guard let chanData = pcm48k.floatChannelData?[0] else { return }
+    let count = Int(pcm48k.frameLength)
+    if count <= 0 { return }
+
+    for i in 0..<count {
+      micAccumulator.append(chanData[i])
+    }
+
+    // Emette blocchi contigui da 2048 campioni (48 kHz) al massimo a ~12.5 Hz (ogni >= 80 ms)
+    while micAccumulator.count >= 2048 {
+      let block = Array(micAccumulator.prefix(2048))
+      micAccumulator.removeFirst(2048)
+
+      let now = CACurrentMediaTime()
+      if now - lastMicEmitTime < 0.080 {
+        continue
+      }
+      lastMicEmitTime = now
+
+      var sumSq: Double = 0.0
+      var peakAbs: Float = 0.0
+      for s in block {
+        let a = abs(s)
+        if a > peakAbs { peakAbs = a }
+        sumSq += Double(s) * Double(s)
+      }
+      let rms = sqrt(sumSq / 2048.0)
+      let rmsDbfs = rms > 1e-6 ? max(-120.0, min(0.0, 20.0 * log10(rms))) : -120.0
+      let peakDbfs = peakAbs > 1e-6 ? max(-120.0, min(0.0, 20.0 * log10(Double(peakAbs)))) : -120.0
+
+      let rawData = block.withUnsafeBufferPointer { Data(buffer: $0) }
+      let typed = FlutterStandardTypedData(float32: rawData)
+      DispatchQueue.main.async {
+        self.micStreamHandler.send([
+          "type": "audio_frame",
+          "sampleRate": 48000,
+          "sessionMode": "measurement",
+          "rmsDbfs": rmsDbfs,
+          "peakDbfs": peakDbfs,
+          "samples": typed
+        ])
+      }
+    }
+  }
+
+  private func stopMic(completion: @escaping (Bool) -> Void) {
+    let finalizeStop: () -> Void = { [weak self] in
+      guard let self = self else { return }
+      self.isMicActive = false
+      self.micEngine?.inputNode.removeTap(onBus: 0)
+      self.micEngine?.stop()
+      self.micEngine = nil
+      self.micConverter = nil
+      self.micQueue.async {
+        self.micAccumulator.removeAll(keepingCapacity: false)
+      }
+      let session = AVAudioSession.sharedInstance()
+      try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .defaultToSpeaker])
+      try? session.setActive(true)
+      self.log("stopMic OK -> AVAudioSession ripristinata a .playback (.default)")
+      DispatchQueue.main.async {
+        self.micStreamHandler.send(["type": "mic_state", "state": "stopped"])
+        completion(true)
+      }
+    }
+
+    if isMicRecording {
+      stopWavRecording { _ in
+        finalizeStop()
+      }
+    } else {
+      finalizeStop()
+    }
+  }
+
+  private func startWavRecording(completion: @escaping ([String: Any]) -> Void) {
+    guard isMicActive else {
+      completion(["ok": false, "error": "MIC_NOT_ACTIVE"])
+      return
+    }
+    if isMicRecording, let path = currentWavPath {
+      completion(["ok": true, "path": path])
+      return
+    }
+
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    let recDir = docs.appendingPathComponent("recordings", isDirectory: true)
+    do {
+      try FileManager.default.createDirectory(at: recDir, withIntermediateDirectories: true, attributes: nil)
+    } catch {
+      completion(["ok": false, "error": "DIR_CREATE_ERROR"])
+      return
+    }
+
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.dateFormat = "yyyyMMdd_HHmmss"
+    let fileName = "AetherScan_REC_\(df.string(from: Date())).wav"
+    let fileUrl = recDir.appendingPathComponent(fileName)
+
+    let wavSettings: [String: Any] = [
+      AVFormatIDKey: kAudioFormatLinearPCM,
+      AVSampleRateKey: 48000.0,
+      AVNumberOfChannelsKey: 1,
+      AVLinearPCMBitDepthKey: 16,
+      AVLinearPCMIsFloatKey: false,
+      AVLinearPCMIsBigEndianKey: false,
+    ]
+
+    micQueue.async { [weak self] in
+      guard let self = self else { return }
+      do {
+        let file = try AVAudioFile(
+          forWriting: fileUrl,
+          settings: wavSettings,
+          commonFormat: .pcmFormatFloat32,
+          interleaved: false
+        )
+        self.wavAudioFile = file
+        self.currentWavPath = fileUrl.path
+        self.recordingStartMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        self.isMicRecording = true
+        self.log("startWavRecording OK -> \(fileUrl.path)")
+        DispatchQueue.main.async {
+          self.micStreamHandler.send(["type": "mic_state", "state": "recording", "path": fileUrl.path])
+          completion(["ok": true, "path": fileUrl.path, "fileName": fileName])
+        }
+      } catch {
+        self.log("startWavRecording error: \(error.localizedDescription)")
+        DispatchQueue.main.async {
+          completion(["ok": false, "error": "WAV_OPEN_ERROR"])
+        }
+      }
+    }
+  }
+
+  private func stopWavRecording(completion: @escaping ([String: Any]) -> Void) {
+    micQueue.async { [weak self] in
+      guard let self = self else { return }
+      let path = self.currentWavPath ?? ""
+      let startMs = self.recordingStartMs
+      self.isMicRecording = false
+      self.wavAudioFile = nil // Finalizza header WAV RIFF/data su chiusura
+      self.currentWavPath = nil
+      let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+      let durationMs = max(0, nowMs - startMs)
+      let fileSize: Int64 = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+      self.log("stopWavRecording OK -> \(path) (\(fileSize) bytes, \(durationMs) ms)")
+      DispatchQueue.main.async {
+        if self.isMicActive {
+          self.micStreamHandler.send(["type": "mic_state", "state": "active"])
+        }
+        completion(["ok": true, "path": path, "bytes": fileSize, "durationMs": durationMs])
+      }
+    }
+  }
 }
+
+final class MicAudioStreamHandler: NSObject, FlutterStreamHandler {
+  private var sink: FlutterEventSink?
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    sink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    sink = nil
+    return nil
+  }
+
+  func send(_ payload: [String: Any]) {
+    sink?(payload)
+  }
+}
+
 

@@ -19,6 +19,15 @@ import 'vocal_trigger_engine.dart';
 import 'k2_led_bar.dart';
 import 'k2_controller.dart';
 
+/// Stato reale del microfono (Fase 2)
+enum MicStatus {
+  inactive,
+  active,
+  permissionDenied,
+  recording,
+  androidUnsupported,
+}
+
 /// Modalità operative selezionabili dal Menu Hamburger
 enum AppOperatingMode {
   /// Suite severa: grafici puri, Z-Score >= 3.5σ, Log CSV SHA-256 e Coincidenza Dual-Trigger
@@ -64,16 +73,17 @@ class IndustrialMetrologyScreen extends StatefulWidget {
 class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> with WidgetsBindingObserver {
   static const _audioChannel = MethodChannel('com.aetherscan.pro/audio');
   static const _sensorChannel = EventChannel('com.aetherscan.pro/sensors');
+  static const _micAudioChannel = EventChannel('com.aetherscan.pro/mic_audio');
 
   // ── Moduli Scientifici Disaccoppiati ──
   late final BaselineEngine _baselineEngine;
   late final DeterministicTriggerEngine _triggerEngine;
-  late final AnalyticalDSPChain _dspChain;
   late final FFTSpectrumEngine _fftEngine;
   late final ForensicSessionLogger _forensicLogger;
 
   // ── Stato Telemetrico e Hardware ──
   StreamSubscription<dynamic>? _sensorSubscription;
+  StreamSubscription<dynamic>? _micSubscription;
   Timer? _dspSimulationTimer;
 
   bool _isCalibrating = false;
@@ -86,9 +96,15 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   double _currentPressure = 1013.25;
 
   final List<double> _emfOscilloscopeHistory = [];
-  Float64List _currentFftDbfs = Float64List(256);
+  Float64List _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
   double _audioPeakHz = 0.0;
-  double _audioPeakDbfs = -100.0;
+  double _audioPeakDbfs = -120.0;
+  double _micRmsDbfs = -120.0;
+  MicStatus _micStatus = MicStatus.inactive;
+  String _micSessionMode = '';
+
+  bool get _isMicRealActive =>
+      _micStatus == MicStatus.active || _micStatus == MicStatus.recording;
 
   TriggerResult? _lastTriggerResult;
   String _deviceHwid = 'INITIALIZING...';
@@ -105,9 +121,8 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   Timer? _sensorRetryTimer;
   bool _sensorHasStreamed = false;
 
-  // ── Modulo Vocale Custom Real-Trigger (Completamente Isolato) ──
+  // ── Modulo Vocale Custom Real-Trigger (Disattivato in Fase 1) ──
   late final VocalTriggerEngine _vocalTriggerEngine;
-  VocalTriggerEvent? _lastVocalEvent;
 
   static const MethodChannel _wakeLockChannel = MethodChannel('aetherscan/wakelock');
 
@@ -175,8 +190,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
       baseline: initialBaseline,
     );
 
-    _dspChain = AnalyticalDSPChain(sampleRate: 48000.0);
-    _fftEngine = FFTSpectrumEngine(fftSize: 512, sampleRate: 48000.0);
+    _fftEngine = FFTSpectrumEngine(fftSize: 2048, sampleRate: 48000.0);
     _spectralSweepEngine = SpectralSweepEngine(
       sampleRate: 48000.0,
       band: SweepBand.fm,
@@ -203,9 +217,11 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
     _baselineEngine.onProgress = null;
     _baselineEngine.onComplete = null;
     _sensorSubscription?.cancel();
+    _micSubscription?.cancel();
     _sensorRetryTimer?.cancel();
     _dspSimulationTimer?.cancel();
     _baselineEngine.cancelCalibration();
+    _k2Controller.dispose();
     super.dispose();
   }
 
@@ -332,27 +348,28 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
 
     // Allarmi sonori e registrazione forense scattano SOLO se Metrology Monitoring è espressamente attivo
     if (_isMetrologyMonitoringActive) {
+      final double? realPeakHz = _isMicRealActive ? _audioPeakHz : null;
+      final double? realPeakDbfs = _isMicRealActive ? _audioPeakDbfs : null;
       if (res.shouldTriggerAlarmSound) {
         // COINCIDENZA DUAL-TRIGGER: Tocco (|A_dyn| >= 3.2 m/s²) + Anomalia EMF (|Z| >= 3.5σ)
-        // Unica condizione abilitata all'emissione del suono di allarme personalizzato!
         _playAlarmSound();
         _forensicLogger.logTrigger(
           res,
           pressureHpa: _currentPressure,
-          audioPeakHz: _audioPeakHz,
-          audioPeakDbfs: _audioPeakDbfs,
+          audioPeakHz: realPeakHz,
+          audioPeakDbfs: realPeakDbfs,
         );
       } else if (res.isEnvironmentalAnomaly) {
-        // Anomalia metrologica pura (|Z| >= 3.5σ ma nessun tocco): registrazione forense senza suono tocco
+        // Anomalia metrologica pura (|Z| >= 3.5σ ma nessun tocco)
         _forensicLogger.logTrigger(
           res,
           pressureHpa: _currentPressure,
-          audioPeakHz: _audioPeakHz,
-          audioPeakDbfs: _audioPeakDbfs,
+          audioPeakHz: realPeakHz,
+          audioPeakDbfs: realPeakDbfs,
         );
       } else if (res.isMechanicalTouch) {
         // Urto o contatto meccanico sul telaio senza anomalia EMF contemporanea
-        _playAlertBeep(520, 80); // Feedback acustico istantaneo di avvenuto impatto fisico
+        _playAlertBeep(520, 80);
         _forensicLogger.logTrigger(
           res,
           pressureHpa: _currentPressure,
@@ -419,65 +436,290 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
       if (_activeMode == AppOperatingMode.spectralSweep) {
         if (isSweepRunning && _lastSweepFrame != null) {
           buffer = _lastSweepFrame!.audioBuffer;
-        } else {
-          // Sweep in pausa: nessun calcolo pesante né audio nativo
-          buffer = List<double>.filled(512, 0.0);
-        }
-      } else {
-        // Metrology Pro: calcoli attivi solo se il monitoraggio è abilitato dall'utente
-        if (_isMetrologyMonitoringActive) {
-          buffer = List<double>.generate(512, (i) {
-            final t = i / 48000.0;
-            final baseNoise = (Random().nextDouble() - 0.5) * 0.002;
-            final anomalySig = (_lastTriggerResult?.isAnomaly ?? false)
-                ? sin(2.0 * pi * 1420.0 * t) * 0.15
-                : 0.0;
-            return _dspChain.process(baseNoise + anomalySig);
+          final fftResult = _fftEngine.analyze(buffer);
+          if (!mounted) return;
+          setState(() {
+            _currentFftDbfs = fftResult.magnitudesDbfs;
+            _audioPeakHz = fftResult.peakFrequencyHz;
           });
         } else {
-          // Metrology in standby: buffer piatto, nessun carico DSP né audio
-          buffer = List<double>.filled(512, 0.0);
-        }
-      }
-
-      // ── Modulo Vocale Custom Real-Trigger (Completamente Isolato) ──
-      // Attivo se abilitato dall'utente E almeno uno dei moduli (Metrologia o Sweep) è in esecuzione
-      final bool isSystemRunning = _isMetrologyMonitoringActive || isSweepRunning;
-
-      if (_vocalTriggerEngine.isEnabled && isSystemRunning) {
-        final now = DateTime.now();
-        final vocalEvent = _vocalTriggerEngine.evaluate(
-          now: now,
-          deltaEmf: deltaEmf,
-          zScoreEmf: zScore,
-          dynamicAccel: _currentDynamicVib,
-          lorenzX: _spectralSweepEngine.lorenzX,
-          currentFrequency: _spectralSweepEngine.currentFrequency,
-        );
-
-        if (vocalEvent != null) {
-          try {
-            _audioChannel.invokeMethod('speak', {
-              'text': vocalEvent.word,
-              'volume': _masterVolume,
-              'pitch': 0.85,
+          // Sweep in pausa: spettro silenzioso se mic non attivo
+          if (!_isMicRealActive && mounted) {
+            setState(() {
+              _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
+              _audioPeakHz = 0.0;
+              _audioPeakDbfs = -120.0;
             });
-          } catch (_) {}
-          _lastVocalEvent = vocalEvent;
+          }
+        }
+      } else {
+        // Metrology Pro: se mic reale NON attivo -> spettro silenzioso e nessun picco inventato
+        if (!_isMicRealActive && mounted) {
+          setState(() {
+            _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
+            _audioPeakHz = 0.0;
+            _audioPeakDbfs = -120.0;
+            _micRmsDbfs = -120.0;
+          });
         }
       }
 
-      final fftResult = _fftEngine.analyze(buffer);
-      if (!mounted) return;
-      setState(() {
-        _currentFftDbfs = fftResult.magnitudesDbfs;
-        _audioPeakHz = fftResult.peakFrequencyHz;
-        _audioPeakDbfs = fftResult.peakMagnitudeDbfs;
-      });
+      // Fase 2: Modulo lessicale/vocale a dizionari mantenuto in silenzio (nessun TTS/ASR).
     });
   }
 
+  void _startMicStreamListener() {
+    _micSubscription?.cancel();
+    try {
+      _micSubscription = _micAudioChannel.receiveBroadcastStream().listen(
+        (dynamic event) {
+          if (event == null || !mounted) return;
+          final map = Map<String, dynamic>.from(event as Map);
+          final type = map['type'] as String? ?? '';
+          if (type == 'audio_frame') {
+            if (!_isMicRealActive) return;
+            final rawSamples = map['samples'];
+            if (rawSamples is List && rawSamples.isNotEmpty) {
+              final samples = rawSamples.map((e) => (e as num).toDouble()).toList(growable: false);
+              final fftResult = _fftEngine.analyze(samples);
+              final rms = (map['rmsDbfs'] as num?)?.toDouble() ?? computeRmsDbfs(samples);
+              final modeStr = map['sessionMode'] as String? ?? 'measurement';
+              setState(() {
+                _currentFftDbfs = fftResult.magnitudesDbfs;
+                _audioPeakHz = fftResult.peakFrequencyHz;
+                _audioPeakDbfs = fftResult.peakMagnitudeDbfs;
+                _micRmsDbfs = rms;
+                _micSessionMode = modeStr;
+              });
+            }
+          } else if (type == 'mic_state') {
+            final st = map['state'] as String? ?? '';
+            setState(() {
+              if (st == 'denied') {
+                _micStatus = MicStatus.permissionDenied;
+                _micSessionMode = '';
+              } else if (st == 'recording') {
+                _micStatus = MicStatus.recording;
+              } else if (st == 'active') {
+                _micStatus = MicStatus.active;
+                _micSessionMode = map['sessionMode'] as String? ?? 'measurement';
+              } else if (st == 'stopped' || st == 'interrupted') {
+                _micStatus = MicStatus.inactive;
+                _micSessionMode = '';
+                _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
+                _audioPeakHz = 0.0;
+                _audioPeakDbfs = -120.0;
+                _micRmsDbfs = -120.0;
+              }
+            });
+          }
+        },
+        onError: (_) {},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _toggleMic() async {
+    if (_isMicRealActive) {
+      try {
+        await _audioChannel.invokeMethod('stopMic');
+      } catch (_) {}
+      _micSubscription?.cancel();
+      if (mounted) {
+        setState(() {
+          _micStatus = MicStatus.inactive;
+          _micSessionMode = '';
+          _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
+          _audioPeakHz = 0.0;
+          _audioPeakDbfs = -120.0;
+          _micRmsDbfs = -120.0;
+        });
+      }
+      return;
+    }
+
+    // Mutua esclusione: sweep attivo => startMic rifiutato con messaggio chiaro
+    if (_isSweepAudioActive || _spectralSweepEngine.direction != SweepDirection.paused) {
+      _showToast('Mutua esclusione: metti in pausa lo Sweep prima di avviare il microfono');
+      return;
+    }
+
+    _startMicStreamListener();
+    try {
+      final resp = await _audioChannel.invokeMethod<dynamic>('startMic');
+      if (!mounted) return;
+      if (resp is Map) {
+        final ok = resp['ok'] == true;
+        if (ok) {
+          setState(() {
+            _micStatus = MicStatus.active;
+            _micSessionMode = (resp['sessionMode'] as String?) ?? 'measurement';
+          });
+          _showToast('Microfono reale attivo: 48 kHz mono (mode .$_micSessionMode)');
+        } else {
+          final err = resp['error'] as String? ?? 'ERRORE_MIC';
+          _micSubscription?.cancel();
+          setState(() {
+            if (err == 'MIC_NOT_IMPLEMENTED_ANDROID') {
+              _micStatus = MicStatus.androidUnsupported;
+            } else if (err == 'PERMISSION_DENIED') {
+              _micStatus = MicStatus.permissionDenied;
+            } else {
+              _micStatus = MicStatus.inactive;
+            }
+          });
+          if (err == 'MIC_NOT_IMPLEMENTED_ANDROID') {
+            _showToast('Microfono reale: SOLO iOS IN FASE 2');
+          } else if (err == 'PERMISSION_DENIED') {
+            _showToast('Permesso microfono negato nelle Impostazioni iOS');
+          } else if (err == 'SWEEP_ACTIVE') {
+            _showToast('Mutua esclusione: Sweep attivo, microfono rifiutato');
+          } else {
+            _showToast('Errore avvio microfono: $err');
+          }
+        }
+      }
+    } catch (_) {
+      _micSubscription?.cancel();
+    }
+  }
+
+  Future<void> _toggleRecording() async {
+    if (!_isMicRealActive) {
+      _showToast('Attiva prima il microfono reale per registrare WAV');
+      return;
+    }
+    if (_micStatus == MicStatus.recording) {
+      try {
+        final resp = await _audioChannel.invokeMethod<dynamic>('stopRecording');
+        if (!mounted) return;
+        setState(() {
+          _micStatus = MicStatus.active;
+        });
+        if (resp is Map && resp['ok'] == true) {
+          final bytes = resp['bytes'] ?? 0;
+          _showToast('WAV salvato e finalizzato ($bytes byte)');
+        }
+      } catch (_) {}
+      return;
+    }
+
+    try {
+      final resp = await _audioChannel.invokeMethod<dynamic>('startRecording');
+      if (!mounted) return;
+      if (resp is Map && resp['ok'] == true) {
+        setState(() {
+          _micStatus = MicStatus.recording;
+        });
+        _showToast('REC WAV PCM16 48 kHz avviato');
+      } else {
+        final err = (resp is Map ? resp['error'] : null) ?? 'REC_ERROR';
+        _showToast('Impossibile avviare REC WAV: $err');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _showRecordingsDialog() async {
+    List<File> files = [];
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/recordings');
+      if (await dir.exists()) {
+        files = dir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.toLowerCase().endsWith('.wav'))
+            .toList()
+          ..sort((a, b) => b.path.compareTo(a.path));
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDlgState) => AlertDialog(
+          backgroundColor: IndustrialPalette.surface,
+          title: const Text(
+            'REGISTRAZIONI WAV LOCALI',
+            style: TextStyle(fontFamily: 'monospace', fontSize: 13, fontWeight: FontWeight.bold),
+          ),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'PCM16 48 kHz mono in Documents/recordings. Riproduzione in-app rimandata: usa Condividi per riascolto locale.',
+                  style: TextStyle(fontSize: 10, color: IndustrialPalette.textMuted),
+                ),
+                const SizedBox(height: 10),
+                if (files.isEmpty)
+                  const Text(
+                    'Nessuna registrazione WAV salvata.',
+                    style: TextStyle(fontSize: 11, fontFamily: 'monospace', color: IndustrialPalette.textMuted),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: files.length,
+                      itemBuilder: (_, idx) {
+                        final f = files[idx];
+                        final name = f.uri.pathSegments.isNotEmpty ? f.uri.pathSegments.last : f.path;
+                        final sizeKb = (f.lengthSync() / 1024.0).toStringAsFixed(1);
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(name, style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace')),
+                          subtitle: Text('$sizeKb KB', style: const TextStyle(fontSize: 9.5, color: IndustrialPalette.textMuted)),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.share, size: 16, color: IndustrialPalette.phosphorCyan),
+                                onPressed: () {
+                                  Share.shareXFiles(
+                                    [XFile(f.path, mimeType: 'audio/wav')],
+                                    subject: name,
+                                    sharePositionOrigin: _resolveShareOrigin(),
+                                  );
+                                },
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline, size: 16, color: IndustrialPalette.alertRed),
+                                onPressed: () async {
+                                  try {
+                                    await f.delete();
+                                    setDlgState(() => files.removeAt(idx));
+                                  } catch (_) {}
+                                },
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('CHIUDI', style: TextStyle(fontFamily: 'monospace', color: IndustrialPalette.phosphorCyan)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _playAlertBeep(int freq, int durationMs) {
+    // Mutua esclusione: microfono attivo => nessun beep/audio in uscita
+    if (_isMicRealActive) return;
     try {
       _audioChannel.invokeMethod('playBeep', {'freq': freq, 'durationMs': durationMs});
     } catch (_) {}
@@ -493,6 +735,10 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   }
 
   void _startSweepAudio() {
+    if (_isMicRealActive) {
+      _showToast('Mutua esclusione: ferma il microfono prima di avviare lo Sweep');
+      return;
+    }
     if (_isSweepAudioActive) return;
     _isSweepAudioActive = true;
     try {
@@ -696,9 +942,9 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             ),
             const SizedBox(height: 6),
             const Text(
-              '• Motore Audio Sweep Reale: streaming continuo rumore radio AM/FM calibrato su speaker di sistema.\n'
-              '• Accelerometro Reale iOS: campionamento continuo urti in m/s² con feedback acustico immediato.\n'
-              '• Aggiornamento Diretto Senza Cavo: download pacchetto IPA/APK con un tocco da Safari/AltStore.\n'
+              '• Sintesi Audio Sweep (Lorenz/Sinusoide): audio sintetico modulato dai sensori (no RF reale).\n'
+              '• Accelerometro & Magnetometro: campionamento hardware in m/s² e µT con soglia dual-trigger.\n'
+              '• Microfono: NON ATTIVO in Fase 1 (nessun dato audio sintetico).\n'
               '• Esportazione Forense Diretta: file CSV RFC 4180 e JSON salvati su disco con Share Sheet nativo.\n'
               '• Blocco Doppio Trigger: coincidenza simultanea tra urto (|A_dyn| >= 3.2 m/s²) e anomalia (Z >= 3.5σ).',
               style: TextStyle(fontSize: 10, color: IndustrialPalette.textMuted, height: 1.35),
@@ -1017,7 +1263,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               style: TextStyle(fontFamily: 'monospace', fontWeight: FontWeight.bold, fontSize: 13),
             ),
             subtitle: const Text(
-              'Scansione radio live accoppiata in tempo reale ai sensori fisici. Zero dizionari o voci simulate.',
+              'Sintesi caotica Lorenz/sinusoide modulata dai sensori (no radio RF reale).',
               style: TextStyle(fontSize: 10, color: IndustrialPalette.textMuted),
             ),
             selected: _activeMode == AppOperatingMode.spectralSweep,
@@ -1060,40 +1306,26 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
           ),
           const Divider(color: IndustrialPalette.border),
           ListTile(
-            leading: Icon(
-              _vocalTriggerEngine.isEnabled ? Icons.record_voice_over : Icons.voice_over_off,
-              color: _vocalTriggerEngine.isEnabled ? IndustrialPalette.phosphorGreen : IndustrialPalette.textMuted,
+            leading: const Icon(
+              Icons.voice_over_off,
+              color: IndustrialPalette.textMuted,
               size: 20,
             ),
-            title: const Text('Modulo Vocale Real-Trigger', style: TextStyle(fontFamily: 'monospace', fontSize: 11, fontWeight: FontWeight.bold)),
-            subtitle: Text(
-              _vocalTriggerEngine.isEnabled ? 'ATTIVO • Risonanza lessicale (|Z| >= 3.0σ)' : 'SPENTO (Standby)',
+            title: const Text('Lessico Deterministico da EMF', style: TextStyle(fontFamily: 'monospace', fontSize: 11, fontWeight: FontWeight.bold)),
+            subtitle: const Text(
+              'LESSICO DETERMINISTICO DA EMF — NON VOCE, DISATTIVATO',
               style: TextStyle(
                 fontSize: 9.5,
-                color: _vocalTriggerEngine.isEnabled ? IndustrialPalette.phosphorGreen : IndustrialPalette.textMuted,
+                color: IndustrialPalette.textMuted,
               ),
             ),
             trailing: Switch(
-              value: _vocalTriggerEngine.isEnabled,
-              activeThumbColor: IndustrialPalette.phosphorGreen,
-              onChanged: (val) {
-                setState(() {
-                  _vocalTriggerEngine.setEnabled(val);
-                });
-                Navigator.pop(context);
-                _showToast(val
-                    ? 'Modulo Vocale Real-Trigger ABILITATO'
-                    : 'Modulo Vocale DISABILITATO (Standby)');
-              },
+              value: false,
+              onChanged: null,
             ),
             onTap: () {
-              setState(() {
-                _vocalTriggerEngine.setEnabled(!_vocalTriggerEngine.isEnabled);
-              });
               Navigator.pop(context);
-              _showToast(_vocalTriggerEngine.isEnabled
-                  ? 'Modulo Vocale Real-Trigger ABILITATO'
-                  : 'Modulo Vocale DISABILITATO (Standby)');
+              _showToast('LESSICO DETERMINISTICO DA EMF — NON VOCE, DISATTIVATO');
             },
           ),
           const Divider(color: IndustrialPalette.border),
@@ -1259,21 +1491,14 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             onPressed: _showVolumeDialog,
           ),
           IconButton(
-            icon: Icon(
-              _vocalTriggerEngine.isEnabled ? Icons.record_voice_over : Icons.voice_over_off,
-              color: _vocalTriggerEngine.isEnabled ? IndustrialPalette.phosphorGreen : IndustrialPalette.textMuted,
+            icon: const Icon(
+              Icons.voice_over_off,
+              color: IndustrialPalette.textMuted,
               size: 20,
             ),
-            tooltip: _vocalTriggerEngine.isEnabled
-                ? 'Modulo Vocale: ATTIVO'
-                : 'Modulo Vocale: SPENTO (Tocca per abilitare)',
+            tooltip: 'LESSICO DETERMINISTICO DA EMF — NON VOCE, DISATTIVATO',
             onPressed: () {
-              setState(() {
-                _vocalTriggerEngine.setEnabled(!_vocalTriggerEngine.isEnabled);
-              });
-              _showToast(_vocalTriggerEngine.isEnabled
-                  ? 'Modulo Vocale Real-Trigger ABILITATO'
-                  : 'Modulo Vocale DISABILITATO (Standby)');
+              _showToast('LESSICO DETERMINISTICO DA EMF — NON VOCE, DISATTIVATO');
             },
           ),
           IconButton(
@@ -1316,8 +1541,12 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               onDirectionChanged: (dir) => setState(() => _spectralSweepEngine.setDirection(dir)),
               onVolumeChanged: _setMasterVolume,
               onTogglePause: () {
+                final willBePaused = _spectralSweepEngine.direction != SweepDirection.paused;
+                if (!willBePaused && _isMicRealActive) {
+                  _showToast('Mutua esclusione: ferma il microfono prima di avviare lo Sweep');
+                  return;
+                }
                 setState(() {
-                  final willBePaused = _spectralSweepEngine.direction != SweepDirection.paused;
                   _spectralSweepEngine.setPaused(willBePaused);
                   if (willBePaused) {
                     _stopSweepAudio();
@@ -1422,7 +1651,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             ),
           ),
 
-          // ── Pillola HUD: Modulo Vocale Custom Real-Trigger ──
+          // ── Pillola HUD: Lessico Deterministico (Disattivato in Fase 1) ──
           if (_vocalTriggerEngine.isEnabled)
             Container(
               margin: const EdgeInsets.only(bottom: 8),
@@ -1431,34 +1660,26 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
                 color: IndustrialPalette.surface,
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(
-                  color: _lastVocalEvent != null
-                      ? IndustrialPalette.phosphorGreen
-                      : IndustrialPalette.textMuted.withValues(alpha: 0.4),
+                  color: IndustrialPalette.textMuted.withValues(alpha: 0.4),
                   width: 1.0,
                 ),
               ),
-              child: Row(
+              child: const Row(
                 children: [
                   Icon(
-                    Icons.record_voice_over,
+                    Icons.voice_over_off,
                     size: 14,
-                    color: _lastVocalEvent != null
-                        ? IndustrialPalette.phosphorGreen
-                        : IndustrialPalette.textMuted,
+                    color: IndustrialPalette.textMuted,
                   ),
-                  const SizedBox(width: 8),
+                  SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      _lastVocalEvent != null
-                          ? 'VOCAL ECHO: "${_lastVocalEvent!.word}" (Z=${_lastVocalEvent!.zScore.toStringAsFixed(1)} | Δ=${_lastVocalEvent!.deltaEmf.toStringAsFixed(1)}µT)'
-                          : 'VOCAL TRIGGER: IN ASCOLTO (Soglia |Z| >= 3.0σ)',
+                      'LESSICO DETERMINISTICO DA EMF — NON VOCE, DISATTIVATO',
                       style: TextStyle(
                         fontSize: 9.5,
                         fontWeight: FontWeight.bold,
                         fontFamily: 'monospace',
-                        color: _lastVocalEvent != null
-                            ? IndustrialPalette.textWhite
-                            : IndustrialPalette.textMuted,
+                        color: IndustrialPalette.textMuted,
                       ),
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -1516,10 +1737,16 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               const SizedBox(width: 8),
               Expanded(
                 child: IndustrialTelemetryCard(
-                  label: 'SNR / Audio Peak',
+                  label: 'EMF SNR',
                   value: snrDb.toStringAsFixed(1),
                   unit: 'dB',
-                  delta: '${_audioPeakHz.round()} Hz (${_audioPeakDbfs.round()} dBFS)',
+                  delta: _micStatus == MicStatus.androidUnsupported
+                      ? 'SOLO iOS IN FASE 2'
+                      : (_micStatus == MicStatus.permissionDenied
+                          ? 'MIC PERMESSO NEGATO'
+                          : (_isMicRealActive
+                              ? 'MIC RMS ${_micRmsDbfs.toStringAsFixed(1)} dBFS'
+                              : 'MIC NON ATTIVO')),
                   accentColor: snrDb >= 15.0
                       ? IndustrialPalette.phosphorCyan
                       : IndustrialPalette.textMuted,
@@ -1527,11 +1754,11 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
 
           // ── 2. Oscilloscopio Vettoriale & Spettrogramma ──
           Expanded(
-            flex: 3,
+            flex: 2,
             child: Container(
               decoration: BoxDecoration(
                 color: IndustrialPalette.surface,
@@ -1611,21 +1838,38 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
                     ),
                     child: Row(
                       children: [
-                        const Text(
-                          'SPETTROGRAMMA FFT (dBFS) • NOTCH 50Hz ATTIVO',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                            color: IndustrialPalette.textMuted,
-                            fontFamily: 'monospace',
+                        Expanded(
+                          child: Text(
+                            _micStatus == MicStatus.recording
+                                ? 'SPETTRO AUDIO (dBFS) • REC WAV 48kHz (.measurement)'
+                                : (_micStatus == MicStatus.active
+                                    ? 'SPETTRO AUDIO (dBFS) • MIC ATTIVO 48kHz (.$_micSessionMode)'
+                                    : (_micStatus == MicStatus.androidUnsupported
+                                        ? 'SPETTRO AUDIO (dBFS) • SOLO iOS IN FASE 2'
+                                        : (_micStatus == MicStatus.permissionDenied
+                                            ? 'SPETTRO AUDIO (dBFS) • PERMESSO NEGATO'
+                                            : 'SPETTRO AUDIO (dBFS) • MIC NON ATTIVO'))),
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: _isMicRealActive
+                                  ? IndustrialPalette.phosphorGreen
+                                  : IndustrialPalette.textMuted,
+                              fontFamily: 'monospace',
+                            ),
                           ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 8),
                         Text(
-                          'Picco: ${_audioPeakHz.round()} Hz',
-                          style: const TextStyle(
+                          _isMicRealActive
+                              ? 'Picco ${_audioPeakHz.round()} Hz | ${_micRmsDbfs.toStringAsFixed(1)} dBFS'
+                              : 'NESSUN SEGNALE',
+                          style: TextStyle(
                             fontSize: 9,
-                            color: IndustrialPalette.phosphorCyan,
+                            color: _isMicRealActive
+                                ? IndustrialPalette.phosphorCyan
+                                : IndustrialPalette.textMuted,
                             fontFamily: 'monospace',
                           ),
                         ),
@@ -1637,7 +1881,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
                       borderRadius: const BorderRadius.vertical(bottom: Radius.circular(6)),
                       child: CustomPaint(
                         painter: IndustrialSpectrumPainter(
-                          magnitudesDbfs: _currentFftDbfs.take(64).toList(),
+                          magnitudesDbfs: _currentFftDbfs.take(128).toList(),
                           peakFrequencyHz: _audioPeakHz,
                         ),
                       ),
@@ -1647,7 +1891,76 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               ),
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 6),
+
+          // ── 3b. Controlli Microfono Reale & REC WAV Locale ──
+          SizedBox(
+            height: 30,
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: Icon(
+                      _isMicRealActive ? Icons.mic : Icons.mic_none,
+                      size: 13,
+                    ),
+                    label: Text(
+                      _isMicRealActive ? 'STOP MIC' : 'MIC 48kHz',
+                      style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _isMicRealActive
+                          ? IndustrialPalette.phosphorGreen
+                          : IndustrialPalette.phosphorCyan,
+                      side: BorderSide(
+                        color: _isMicRealActive
+                            ? IndustrialPalette.phosphorGreen
+                            : IndustrialPalette.border,
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                      minimumSize: const Size(0, 28),
+                    ),
+                    onPressed: _toggleMic,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: Icon(
+                      _micStatus == MicStatus.recording ? Icons.stop : Icons.fiber_manual_record,
+                      size: 13,
+                    ),
+                    label: Text(
+                      _micStatus == MicStatus.recording ? 'STOP REC' : 'REC WAV',
+                      style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: _micStatus == MicStatus.recording
+                          ? IndustrialPalette.alertRed
+                          : IndustrialPalette.textWhite,
+                      side: BorderSide(
+                        color: _micStatus == MicStatus.recording
+                            ? IndustrialPalette.alertRed
+                            : IndustrialPalette.border,
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                      minimumSize: const Size(0, 28),
+                    ),
+                    onPressed: _toggleRecording,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  icon: const Icon(Icons.folder_open, size: 17, color: IndustrialPalette.phosphorCyan),
+                  tooltip: 'Registrazioni WAV locali',
+                  onPressed: _showRecordingsDialog,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 30, minHeight: 28),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
 
           // ── 4. Forensic Action Buttons ──
           Row(

@@ -97,7 +97,7 @@ class SpectralSweepView extends StatelessWidget {
                       ],
                     ),
                     Text(
-                      currentBand == SweepBand.fm ? 'FM VHF (87.5 - 108 MHz)' : 'AM MW (530 - 1600 kHz)',
+                      currentBand == SweepBand.fm ? 'FM SIMULATA (87.5 - 108 MHz)' : 'AM SIMULATA (530 - 1600 kHz)',
                       style: const TextStyle(
                         fontSize: 10,
                         fontFamily: 'monospace',
@@ -216,7 +216,7 @@ class SpectralSweepView extends StatelessWidget {
                   child: Row(
                     children: [
                       const Text(
-                        'ANALISI SPETTRALE DSP • SENSORI FISICI REALI',
+                        'SPETTRO SINTESI LORENZ/SINUSOIDE (NO RF)',
                         style: TextStyle(
                           fontSize: 9.5,
                           fontWeight: FontWeight.bold,
@@ -508,7 +508,7 @@ class SpectralSweepView extends StatelessWidget {
                 SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    'ZERO DIZIONARI O GENERATORI CASUALI. Modulazione reattiva unicamente ai sensori fisici.',
+                    'SINTESI LORENZ/SINUSOIDE MODULATA DAI SENSORI (NO RADIO RF REALE, NO MICROFONO).',
                     style: TextStyle(
                       fontSize: 9.5,
                       fontFamily: 'monospace',

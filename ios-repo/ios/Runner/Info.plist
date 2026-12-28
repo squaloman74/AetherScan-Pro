@@ -70,6 +70,8 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AetherScan Pro utilizza il microfono su tuo comando per misurare livelli audio reali (dBFS/FFT) e salvare registrazioni WAV locali sul dispositivo.</string>
 	<key>NSMotionUsageDescription</key>
 	<string>AetherScan Pro usa il magnetometro per rilevare anomalie del campo elettromagnetico (sensore EVP/EMF).</string>
 </dict>

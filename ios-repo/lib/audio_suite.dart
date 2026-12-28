@@ -301,3 +301,79 @@ class FFTSpectrumEngine {
     }
   }
 }
+
+/// Calcola il livello RMS in dBFS su campioni normalizzati [-1.0, 1.0].
+/// Ritorna -120.0 in caso di lista vuota o silenzio assoluto.
+double computeRmsDbfs(List<double> samples) {
+  if (samples.isEmpty) return -120.0;
+  double sumSq = 0.0;
+  for (final s in samples) {
+    if (s.isFinite) {
+      sumSq += s * s;
+    }
+  }
+  final double rms = sqrt(sumSq / samples.length);
+  if (rms <= 1e-6) return -120.0;
+  final double db = 20.0 * (log(rms) / ln10);
+  return db.clamp(-120.0, 0.0);
+}
+
+/// Metadati estratti dall'header RIFF/WAVE PCM
+class WavHeaderInfo {
+  final int audioFormat;
+  final int numChannels;
+  final int sampleRate;
+  final int bitsPerSample;
+  final int dataSize;
+
+  const WavHeaderInfo({
+    required this.audioFormat,
+    required this.numChannels,
+    required this.sampleRate,
+    required this.bitsPerSample,
+    required this.dataSize,
+  });
+
+  bool get isPcm16Mono48k =>
+      audioFormat == 1 && numChannels == 1 && sampleRate == 48000 && bitsPerSample == 16;
+}
+
+/// Analizza un header WAV standard (almeno 44 byte). Ritorna null se non valido.
+WavHeaderInfo? parseWavHeader(Uint8List bytes) {
+  if (bytes.length < 44) return null;
+  if (bytes[0] != 0x52 || bytes[1] != 0x49 || bytes[2] != 0x46 || bytes[3] != 0x46) return null; // RIFF
+  if (bytes[8] != 0x57 || bytes[9] != 0x41 || bytes[10] != 0x56 || bytes[11] != 0x45) return null; // WAVE
+  if (bytes[12] != 0x66 || bytes[13] != 0x6D || bytes[14] != 0x74 || bytes[15] != 0x20) return null; // fmt 
+
+  final bd = ByteData.sublistView(bytes);
+  final audioFormat = bd.getUint16(20, Endian.little);
+  final numChannels = bd.getUint16(22, Endian.little);
+  final sampleRate = bd.getUint32(24, Endian.little);
+  final bitsPerSample = bd.getUint16(34, Endian.little);
+
+  // Cerca il chunk 'data' a partire da offset 12 + 8 + fmtChunkSize
+  final fmtSize = bd.getUint32(16, Endian.little);
+  int offset = 20 + fmtSize;
+  int? dataSize;
+  while (offset + 8 <= bytes.length) {
+    final isData = bytes[offset] == 0x64 &&
+        bytes[offset + 1] == 0x61 &&
+        bytes[offset + 2] == 0x74 &&
+        bytes[offset + 3] == 0x61;
+    final chunkSize = bd.getUint32(offset + 4, Endian.little);
+    if (isData) {
+      dataSize = chunkSize;
+      break;
+    }
+    offset += 8 + chunkSize;
+  }
+
+  if (dataSize == null) return null;
+  return WavHeaderInfo(
+    audioFormat: audioFormat,
+    numChannels: numChannels,
+    sampleRate: sampleRate,
+    bitsPerSample: bitsPerSample,
+    dataSize: dataSize,
+  );
+}
