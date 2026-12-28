@@ -48,7 +48,7 @@ class AetherScanProApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'AetherScan-Pro v27-beta3.0 (Metrology Suite)',
+      title: 'AetherScan-Pro v27-beta3.1 (Metrology Suite)',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: IndustrialPalette.background,
@@ -91,9 +91,12 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   int _calibrationRemainingSec = 30;
   int _calibrationSamples = 0;
 
-  double _currentEmf = 42.0;
-  double _currentDynamicVib = 0.04;
-  double _currentPressure = 1013.25;
+  double _currentEmf = 0.0;
+  double _currentDynamicVib = 0.0;
+  double? _currentPressure;
+  String _magAccuracy = 'unknown';
+  final List<double> _emfWarmupSamples = [];
+  static const int _emfWarmupTarget = 20;
 
   final List<double> _emfOscilloscopeHistory = [];
   Float64List _currentFftDbfs = Float64List.fromList(List<double>.filled(1024, -120.0));
@@ -117,7 +120,10 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   double _masterVolume = 0.85;
   bool _isMetrologyMonitoringActive = false; // Spento di default, attivato a comando dall'utente
   bool _initialEmfTareDone = false;
-  final K2Controller _k2Controller = K2Controller();
+  final K2Controller _k2Controller = K2Controller(
+    smoothingAlpha: 0.25,
+    deadbandUt: 0.6,
+  );
   Timer? _sensorRetryTimer;
   bool _sensorHasStreamed = false;
 
@@ -180,14 +186,11 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
       },
     );
 
-    // Inizializza subito la baseline attiva di default (42.0 µT) affinché il K2 e il deltaEmf siano operativi fin dal primo frame
-    final initialBaseline = _baselineEngine.applyQuickTare(42.0, defaultStdDev: 2.0);
-
+    // Nessuna baseline finta a 42.0 µT: il profilo resta null finché non arrivano campioni reali (warm-up/tara/30s)
     _triggerEngine = DeterministicTriggerEngine(
       zThreshold: 3.5,
       touchAccelThreshold: 3.2,
       minPersistenceMs: 150,
-      baseline: initialBaseline,
     );
 
     _fftEngine = FFTSpectrumEngine(fftSize: 2048, sampleRate: 48000.0);
@@ -239,9 +242,14 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   }
 
   void _applyQuickTare() {
-    _k2Controller.tare();
+    if (_currentEmf <= 0.0) {
+      _showToast('In attesa di campioni EMF reali per eseguire la tara');
+      return;
+    }
+    _k2Controller.tare(_currentEmf);
     final taredProfile = _baselineEngine.applyQuickTare(_currentEmf);
     _triggerEngine.setBaseline(taredProfile);
+    _initialEmfTareDone = true;
     setState(() {});
     _showToast('TARA RAPIDA applicata: ${_currentEmf.toStringAsFixed(1)} µT → nuovo riferimento EMF');
   }
@@ -279,14 +287,20 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
           final type = map['type'] as String? ?? '';
 
           if (type == 'emf') {
-            final val = (map['value'] as num?)?.toDouble() ?? 42.0;
-            _handleEmfSample(val);
+            final val = (map['value'] as num?)?.toDouble();
+            final acc = map['accuracy'] as String? ?? 'unknown';
+            if (val != null && val.isFinite && val > 0.0) {
+              _magAccuracy = acc;
+              _handleEmfSample(val);
+            }
           } else if (type == 'accel') {
-            final dyn = (map['dynamic_magnitude'] as num?)?.toDouble() ?? 0.04;
+            final dyn = (map['dynamic_magnitude'] as num?)?.toDouble() ?? 0.0;
             _handleAccelSample(dyn);
           } else if (type == 'pressure') {
-            final p = (map['value'] as num?)?.toDouble() ?? 1013.25;
-            _handlePressureSample(p);
+            final p = (map['value'] as num?)?.toDouble();
+            if (p != null && p.isFinite && p > 0.0) {
+              _handlePressureSample(p);
+            }
           } else if (type == 'touch') {
             // Evento tocco fisico confermato da bridge nativo (cooldown 2.0s, soglia 3.2 m/s²).
             // L'accelerazione dinamica reale è già convogliata dal frame 'accel'.
@@ -301,15 +315,28 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   void _handleEmfSample(double magnitude) {
     _currentEmf = magnitude;
     _k2Controller.ingestRawEmf(magnitude);
-    // Auto-tara iniziale automatica alla prima lettura fisica del sensore se non ancora calibrato
-    if (!_initialEmfTareDone && !_baselineEngine.isCalibrated) {
-      _initialEmfTareDone = true;
-      final autoTareProfile = _baselineEngine.applyQuickTare(magnitude, defaultStdDev: 2.0);
-      _triggerEngine.setBaseline(autoTareProfile);
-    }
     if (_isCalibrating) {
       _baselineEngine.ingestEmfMagnitude(magnitude);
       return;
+    }
+
+    // Warm-up iniziale su campioni reali (mediana + MAD) per evitare baseline finta a 42.0 µT e Z=0.0
+    if (!_initialEmfTareDone && !_baselineEngine.isCalibrated) {
+      _emfWarmupSamples.add(magnitude);
+      if (_emfWarmupSamples.length == 1) {
+        _k2Controller.tare(magnitude);
+      }
+      if (_emfWarmupSamples.length >= _emfWarmupTarget) {
+        final stats = computeMedianAndMad(_emfWarmupSamples);
+        final double estStd = max(stats.mad, 0.8);
+        final autoTareProfile = _baselineEngine.applyQuickTare(
+          stats.median,
+          defaultStdDev: estStd,
+        );
+        _triggerEngine.setBaseline(autoTareProfile);
+        _k2Controller.tare(stats.median);
+        _initialEmfTareDone = true;
+      }
     }
 
     _emfOscilloscopeHistory.add(magnitude);
@@ -386,7 +413,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
   }
 
   void _handlePressureSample(double hPa) {
-    _currentPressure = hPa;
+    if (mounted) setState(() => _currentPressure = hPa);
     if (_isCalibrating) {
       _baselineEngine.ingestPressure(hPa);
     }
@@ -902,7 +929,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             Icon(Icons.info_outline, color: IndustrialPalette.phosphorCyan, size: 22),
             SizedBox(width: 8),
             Text(
-              'AETHERSCAN-PRO v27-beta3.0',
+              'AETHERSCAN-PRO v27-beta3.1',
               style: TextStyle(fontSize: 13, fontFamily: 'monospace', fontWeight: FontWeight.bold),
             ),
           ],
@@ -937,7 +964,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             ),
             const SizedBox(height: 12),
             const Text(
-              'Specifiche Release v27-beta3.0 (Build 2.0.30+280):',
+              'Specifiche Release v27-beta3.1 (Build 2.0.31+301):',
               style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: IndustrialPalette.textWhite),
             ),
             const SizedBox(height: 6),
@@ -1017,7 +1044,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             : (androidUrl ?? defaultUrl);
 
         if (!mounted) return;
-        if (latest.isNotEmpty && latest != 'v27-beta3.0') {
+        if (latest.isNotEmpty && latest != 'v27-beta3.1') {
           _showUpdateResultDialog(
             isNewAvailable: true,
             version: latest,
@@ -1028,7 +1055,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
         } else {
           _showUpdateResultDialog(
             isNewAvailable: false,
-            version: latest.isNotEmpty ? latest : 'v27-beta3.0',
+            version: latest.isNotEmpty ? latest : 'v27-beta3.1',
             message: 'Sei all\'ultima versione disponibile. Tutti i moduli scientifici sono aggiornati.',
           );
           return;
@@ -1037,7 +1064,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
     } catch (_) {}
 
     if (mounted) {
-      _showToast('Sei all\'ultima versione disponibile: v27-beta3.0');
+      _showToast('Sei all\'ultima versione disponibile: v27-beta3.1');
     }
   }
 
@@ -1200,7 +1227,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  'v27-beta3.0 • SCIENTIFIC METROLOGY',
+                  'v27-beta3.1 • SCIENTIFIC METROLOGY',
                   style: TextStyle(
                     fontSize: 9.5,
                     fontWeight: FontWeight.bold,
@@ -1349,7 +1376,7 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
           ListTile(
             leading: const Icon(Icons.system_update_alt, color: IndustrialPalette.phosphorCyan, size: 20),
             title: const Text('Verifica Aggiornamenti', style: TextStyle(fontFamily: 'monospace', fontSize: 11, fontWeight: FontWeight.bold)),
-            subtitle: const Text('v27-beta3.0 • Controlla versione e stato', style: TextStyle(fontSize: 9.5, color: IndustrialPalette.textMuted)),
+            subtitle: const Text('v27-beta3.1 • Controlla versione e stato', style: TextStyle(fontSize: 9.5, color: IndustrialPalette.textMuted)),
             onTap: () {
               Navigator.pop(context);
               _showVersionInfoDialog();
@@ -1419,8 +1446,8 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
                   ),
                   Text(
                     _activeMode == AppOperatingMode.metrologyPro
-                        ? 'v27-beta3.0 • METROLOGY'
-                        : 'v27-beta3.0 • SWEEP',
+                        ? 'v27-beta3.1 • METROLOGY'
+                        : 'v27-beta3.1 • SWEEP',
                     style: TextStyle(
                       fontSize: 8,
                       color: _activeMode == AppOperatingMode.metrologyPro
@@ -1699,13 +1726,19 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
             children: [
               Expanded(
                 child: IndustrialTelemetryCard(
-                  label: 'EMF Modulo',
-                  value: _currentEmf.toStringAsFixed(1),
+                  label: 'EMF Modulo (DC/ELF)',
+                  value: _currentEmf > 0.0 ? _currentEmf.toStringAsFixed(1) : 'N/D',
                   unit: 'µT',
-                  delta: 'Δ ${deltaEmf >= 0 ? '+' : ''}${deltaEmf.toStringAsFixed(1)} (Z=${zScore.toStringAsFixed(1)})',
+                  delta: _magAccuracy == 'uncalibrated'
+                      ? 'CALIBRA A 8 • Δ ${deltaEmf >= 0 ? '+' : ''}${deltaEmf.toStringAsFixed(1)}'
+                      : (_currentEmf > 200.0
+                          ? 'OFFSET/SORGENTE • Δ ${deltaEmf >= 0 ? '+' : ''}${deltaEmf.toStringAsFixed(1)} (Z=${zScore.toStringAsFixed(1)})'
+                          : 'Δ ${deltaEmf >= 0 ? '+' : ''}${deltaEmf.toStringAsFixed(1)} (Z=${zScore.toStringAsFixed(1)}) • ${_magAccuracy.toUpperCase()}'),
                   accentColor: (_lastTriggerResult?.isAnomaly ?? false)
                       ? IndustrialPalette.alertRed
-                      : IndustrialPalette.phosphorCyan,
+                      : (_magAccuracy == 'uncalibrated'
+                          ? IndustrialPalette.alertAmber
+                          : IndustrialPalette.phosphorCyan),
                 ),
               ),
               const SizedBox(width: 8),
@@ -1728,10 +1761,12 @@ class _IndustrialMetrologyScreenState extends State<IndustrialMetrologyScreen> w
               Expanded(
                 child: IndustrialTelemetryCard(
                   label: 'Pressione',
-                  value: _currentPressure.toStringAsFixed(1),
+                  value: _currentPressure != null ? _currentPressure!.toStringAsFixed(1) : 'N/D',
                   unit: 'hPa',
-                  delta: 'Stato Atmosferico',
-                  accentColor: IndustrialPalette.textWhite,
+                  delta: _currentPressure != null ? 'Barometro Reale' : 'Sensore non disponibile',
+                  accentColor: _currentPressure != null
+                      ? IndustrialPalette.textWhite
+                      : IndustrialPalette.textMuted,
                 ),
               ),
               const SizedBox(width: 8),

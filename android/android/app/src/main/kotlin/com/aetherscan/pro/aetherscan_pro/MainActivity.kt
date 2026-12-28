@@ -51,6 +51,8 @@ class MainActivity : FlutterActivity(), SensorEventListener {
     // Rilevamento tocco / sfioramento intelligente (anti-falsi positivi impugnatura)
     private val gravity = FloatArray(3)
     private var isGravityInitialized = false
+    private var accelWarmupCount = 0
+    private var magAccuracy: String = "unknown"
     private var lastTouchTriggerTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -233,6 +235,7 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
     private fun stopSensors() {
         sensorManager.unregisterListener(this)
         isGravityInitialized = false
+        accelWarmupCount = 0
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -280,7 +283,8 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
                         "type" to "emf",
                         "value" to magnitude,
                         "delta" to delta,
-                        "spike" to isSpike
+                        "spike" to isSpike,
+                        "accuracy" to magAccuracy
                     ))
                 }
             }
@@ -304,7 +308,10 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
                 val linearX = event.values[0] - gravity[0]
                 val linearY = event.values[1] - gravity[1]
                 val linearZ = event.values[2] - gravity[2]
-                val impulse = sqrt((linearX * linearX + linearY * linearY + linearZ * linearZ).toDouble())
+                val rawImpulse = sqrt((linearX * linearX + linearY * linearY + linearZ * linearZ).toDouble())
+                val impulse = if (rawImpulse < 0.08) 0.0 else rawImpulse
+                accelWarmupCount++
+                val warmedUp = accelWarmupCount > 10
 
                 runOnUiThread {
                     sensorEventSink?.success(mapOf(
@@ -319,7 +326,7 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
                 // Soglia tarata: 3.2 m/s² (sensibile al tocco/sfioramento, ma ignora oscillazioni lente della mano)
                 // Cooldown anti-rimbalzo allineato Android/iOS: 2.0 s (2000 ms)
                 val now = System.currentTimeMillis()
-                if (impulse > 3.2 && (now - lastTouchTriggerTime > 2000L)) {
+                if (warmedUp && impulse > 3.2 && (now - lastTouchTriggerTime > 2000L)) {
                     lastTouchTriggerTime = now
                     runOnUiThread {
                         sensorEventSink?.success(mapOf(
@@ -341,7 +348,17 @@ EMF Baseline: ${if (emfBaseline < 0) "-1.0" else String.format(java.util.Locale.
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (sensor?.type == Sensor.TYPE_MAGNETIC_FIELD) {
+            magAccuracy = when (accuracy) {
+                SensorManager.SENSOR_STATUS_UNRELIABLE -> "uncalibrated"
+                SensorManager.SENSOR_STATUS_ACCURACY_LOW -> "low"
+                SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> "medium"
+                SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> "high"
+                else -> "unknown"
+            }
+        }
+    }
 
     // ──────────────────────────────────────────────────────────────────
     // Audio Sintetico (Beep / Chime / Prossimità / EMF)

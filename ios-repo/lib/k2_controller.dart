@@ -43,13 +43,13 @@ class K2Controller extends ChangeNotifier {
     return sign * (absDiff - deadbandUt);
   }
 
-  /// Scala a 5 segmenti LED bilanciata:
+  /// Scala a 5 segmenti LED bilanciata (su |ΔEMF| netto dopo deadband):
   /// - 0 LED: Standby
-  /// - LED 1: Normale / Appoggiato o mano ferma (< 2.5 uT netti dopo deadband) -> Verde NORM
-  /// - LED 2: Variazione lieve (2.5 - 6.0 uT) -> Verde Chiaro LOW
-  /// - LED 3: Campo misurabile (6.0 - 15.0 uT) -> Giallo MID
-  /// - LED 4: Campo elevato (15.0 - 30.0 uT) -> Ambra HIGH
-  /// - LED 5: Campo elettronico forte / Saturazione (>= 30.0 uT) -> Rosso MAX
+  /// - LED 1: Normale / Appoggiato o mano ferma (< 1.5 uT) -> Verde NORM
+  /// - LED 2: Variazione lieve (1.5 - 2.5 uT) -> Verde Chiaro LOW
+  /// - LED 3: Campo misurabile (2.5 - 10.0 uT) -> Giallo MID
+  /// - LED 4: Campo elevato (10.0 - 20.0 uT) -> Ambra HIGH
+  /// - LED 5: Campo elettronico forte / Saturazione (>= 20.0 uT) -> Rosso MAX
   int get activeLedCount {
     if (!_isActive) return 0;
     final mag = deltaEmf.abs();

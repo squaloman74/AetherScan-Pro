@@ -88,6 +88,9 @@ class BaselineProfile {
   final double baroMin;
   final double baroMax;
 
+  /// True se la deviazione standard è stimata (es. tara rapida / warm-up) anziché da calibrazione 30s
+  final bool isEstimatedStdDev;
+
   const BaselineProfile({
     required this.calibratedAt,
     required this.duration,
@@ -103,10 +106,12 @@ class BaselineProfile {
     required this.baroStdDev,
     required this.baroMin,
     required this.baroMax,
+    this.isEstimatedStdDev = false,
   });
 
-  /// Indica se il profilo è statisticamente affidabile (almeno 50 campioni per sensore)
-  bool get isValid => totalSamples >= 50 && emfStdDev >= 0.0 && vibStdDev >= 0.0;
+  /// Indica se il profilo è statisticamente utilizzabile (calibrazione >= 50 campioni o tara rapida dichiarata)
+  bool get isValid =>
+      (totalSamples >= 50 || isEstimatedStdDev) && emfStdDev >= 0.0 && vibStdDev >= 0.0;
 
   Map<String, dynamic> toMap() {
     return {
@@ -130,9 +135,25 @@ class BaselineProfile {
         'min_hPa': baroMin,
         'max_hPa': baroMax,
       },
+      'is_estimated_stddev': isEstimatedStdDev,
       'is_valid': isValid,
     };
   }
+}
+
+/// Calcola Mediana e MAD (Median Absolute Deviation scalato 1.4826 per equivalenza gaussiana).
+({double median, double mad}) computeMedianAndMad(List<double> values) {
+  final valid = values.where((v) => v.isFinite).toList()..sort();
+  if (valid.isEmpty) return (median: 0.0, mad: 0.0);
+  final int n = valid.length;
+  final double median = n.isOdd
+      ? valid[n ~/ 2]
+      : 0.5 * (valid[(n ~/ 2) - 1] + valid[n ~/ 2]);
+  final devs = valid.map((v) => (v - median).abs()).toList()..sort();
+  final double rawMad = n.isOdd
+      ? devs[n ~/ 2]
+      : 0.5 * (devs[(n ~/ 2) - 1] + devs[n ~/ 2]);
+  return (median: median, mad: rawMad * 1.4826);
 }
 
 /// Motore di calibrazione iniziale dell'ambiente (30 secondi)
@@ -141,6 +162,7 @@ class BaselineEngine {
   final WelfordAccumulator _emfAcc = WelfordAccumulator();
   final WelfordAccumulator _vibAcc = WelfordAccumulator();
   final WelfordAccumulator _baroAcc = WelfordAccumulator();
+  final List<double> _emfSamples = [];
 
   CalibrationStatus _status = CalibrationStatus.idle;
   DateTime? _startTime;
@@ -201,12 +223,16 @@ class BaselineEngine {
     if (_status != CalibrationStatus.calibrating) return;
     final magnitude = sqrt(bx * bx + by * by + bz * bz);
     _emfAcc.update(magnitude);
+    _emfSamples.add(magnitude);
   }
 
   /// Ingestione diretta modulo EMF già computato
   void ingestEmfMagnitude(double magnitude) {
     if (_status != CalibrationStatus.calibrating) return;
     _emfAcc.update(magnitude);
+    if (magnitude.isFinite) {
+      _emfSamples.add(magnitude);
+    }
   }
 
   /// Ingestione campione accelerometro dinamico (esclusa la gravità 1g)
@@ -253,6 +279,7 @@ class BaselineEngine {
       baroStdDev: prev?.baroStdDev ?? 0.05,
       baroMin: prev?.baroMin ?? 1013.25,
       baroMax: prev?.baroMax ?? 1013.25,
+      isEstimatedStdDev: prev == null ? true : prev.isEstimatedStdDev,
     );
 
     if (notifyComplete) {
@@ -267,10 +294,24 @@ class BaselineEngine {
     final now = DateTime.now();
     final duration = _startTime != null ? now.difference(_startTime!) : targetDuration;
 
-    final double safeEmfMean = _emfAcc.count > 0 ? _emfAcc.mean : (_activeProfile?.emfMean ?? 42.0);
-    final double safeEmfStdDev = (_emfAcc.count > 1 && _emfAcc.standardDeviation > 0.05)
+    double safeEmfMean = _emfAcc.count > 0 ? _emfAcc.mean : (_activeProfile?.emfMean ?? 42.0);
+    double safeEmfStdDev = (_emfAcc.count > 1 && _emfAcc.standardDeviation > 0.05)
         ? _emfAcc.standardDeviation
         : 2.0;
+    if (_emfSamples.length >= 10) {
+      final stats = computeMedianAndMad(_emfSamples);
+      final double gate = max(stats.mad * 5.0, 5.0);
+      final filtered = _emfSamples.where((v) => (v - stats.median).abs() <= gate).toList();
+      if (filtered.isNotEmpty) {
+        final robAcc = WelfordAccumulator();
+        for (final v in filtered) {
+          robAcc.update(v);
+        }
+        safeEmfMean = stats.median;
+        safeEmfStdDev = max(stats.mad, robAcc.standardDeviation);
+        if (safeEmfStdDev <= 0.05) safeEmfStdDev = 0.5;
+      }
+    }
     final double safeEmfMin = _emfAcc.count > 0 ? _emfAcc.min : safeEmfMean;
     final double safeEmfMax = _emfAcc.count > 0 ? _emfAcc.max : safeEmfMean;
 
@@ -305,6 +346,7 @@ class BaselineEngine {
     _emfAcc.reset();
     _vibAcc.reset();
     _baroAcc.reset();
+    _emfSamples.clear();
     _activeProfile = null;
   }
 

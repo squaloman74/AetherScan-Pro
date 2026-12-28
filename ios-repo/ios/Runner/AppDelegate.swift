@@ -20,10 +20,12 @@ import CoreMotion
 
   // Sensori
   private let motionManager     = CMMotionManager()
+  private let altimeter         = CMAltimeter()
   private var sensorEventSink   : FlutterEventSink?
   private var lastProximityNear = false
   private var emfBaseline       : Double = -1
   private var emfSpikeActive    = false
+  private var accelWarmupCount  = 0
 
   // Rilevamento tocco / sfioramento (anti-falsi positivi impugnatura)
   private var lastGravityX: Double = 0.0
@@ -298,10 +300,11 @@ import CoreMotion
   // ──────────────────────────────────────────────────────────────────
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     sensorEventSink = events
+    accelWarmupCount = 0
     startProximitySensor()
-    startMagnetometer()
-    startAccelerometer()
-    log("Sensori avviati: prossimita + EMF + tocco (accelerometro)")
+    startDeviceMotionSensors()
+    startBarometer()
+    log("Sensori avviati: prossimita + DeviceMotion (EMF calibrato + userAcceleration) + barometro")
     return nil
   }
 
@@ -377,8 +380,103 @@ import CoreMotion
   }
 
   // ──────────────────────────────────────────────────────────────────
-  // Magnetometro EMF
+  // DeviceMotion Calibrato (EMF + accuracy + userAcceleration) + Fallback + Barometro
   // ──────────────────────────────────────────────────────────────────
+  private func accuracyString(_ acc: CMMagneticFieldCalibrationAccuracy) -> String {
+    switch acc {
+    case .uncalibrated: return "uncalibrated"
+    case .low:          return "low"
+    case .medium:       return "medium"
+    case .high:         return "high"
+    @unknown default:   return "unknown"
+    }
+  }
+
+  private func startDeviceMotionSensors() {
+    if motionManager.isDeviceMotionAvailable {
+      motionManager.showsDeviceMovementDisplay = true
+      motionManager.deviceMotionUpdateInterval = 0.05 // 20 Hz
+      motionManager.startDeviceMotionUpdates(using: .xArbitraryCorrectedZVertical, to: sensorQueue) { [weak self] motion, _ in
+        guard let self = self, let motion = motion else { return }
+
+        // 1. Magnetometro calibrato (hard-iron offset rimosso da CoreMotion) + accuracy
+        let field = motion.magneticField.field
+        let accStr = self.accuracyString(motion.magneticField.accuracy)
+        let mag = sqrt(field.x * field.x + field.y * field.y + field.z * field.z)
+
+        if mag > 0 {
+          if self.emfBaseline < 0 {
+            self.emfBaseline = mag
+          }
+          let delta = abs(mag - self.emfBaseline)
+          let isSpike = delta > 25.0
+          self.emfBaseline = self.emfBaseline * 0.98 + mag * 0.02
+
+          DispatchQueue.main.async {
+            self.sensorEventSink?([
+              "type": "emf",
+              "value": mag,
+              "delta": delta,
+              "spike": isSpike,
+              "accuracy": accStr
+            ])
+          }
+        }
+
+        // 2. userAcceleration (gravità già rimossa da sensor fusion CoreMotion) in m/s²
+        let ux = motion.userAcceleration.x * 9.80665
+        let uy = motion.userAcceleration.y * 9.80665
+        let uz = motion.userAcceleration.z * 9.80665
+        let rawImpulse = sqrt(ux * ux + uy * uy + uz * uz)
+        // Deadband rumore statico < 0.08 m/s²
+        let impulse = rawImpulse < 0.08 ? 0.0 : rawImpulse
+
+        self.accelWarmupCount += 1
+        let warmedUp = self.accelWarmupCount > 10
+
+        DispatchQueue.main.async {
+          self.sensorEventSink?([
+            "type": "accel",
+            "dynamic_magnitude": impulse,
+            "x": ux,
+            "y": uy,
+            "z": uz
+          ])
+
+          let now = Date().timeIntervalSince1970
+          if warmedUp && impulse > 3.2 && (now - self.lastTouchTriggerTime > 2.0) {
+            self.lastTouchTriggerTime = now
+            self.log("TOUCH RILEVATO userAccel impulse=\(impulse)")
+            self.sensorEventSink?(["type": "touch", "intensity": impulse])
+          }
+        }
+      }
+      log("CMDeviceMotion (.xArbitraryCorrectedZVertical) avviato a 20 Hz")
+    } else {
+      log("CMDeviceMotion non disponibile, fallback su magnetometer + accelerometer raw")
+      startMagnetometer()
+      startAccelerometer()
+    }
+  }
+
+  private func startBarometer() {
+    guard CMAltimeter.isRelativeAltitudeAvailable() else {
+      log("Barometro CMAltimeter non disponibile su questo dispositivo")
+      return
+    }
+    altimeter.startRelativeAltitudeUpdates(to: sensorQueue) { [weak self] data, _ in
+      guard let self = self, let data = data else { return }
+      // CMAltitudeData.pressure è in kPa -> convertiamo in hPa (* 10.0)
+      let hPa = data.pressure.doubleValue * 10.0
+      if hPa > 0 {
+        DispatchQueue.main.async {
+          self.sensorEventSink?(["type": "pressure", "value": hPa])
+        }
+      }
+    }
+    log("Barometro CMAltimeter avviato")
+  }
+
   private func startMagnetometer() {
     if motionManager.isMagnetometerAvailable {
       motionManager.magnetometerUpdateInterval = 0.05 // 20 Hz
@@ -397,28 +495,16 @@ import CoreMotion
         self.emfBaseline = self.emfBaseline * 0.98 + magnitude * 0.02
 
         DispatchQueue.main.async {
-          self.sensorEventSink?(["type": "emf", "value": magnitude, "delta": delta, "spike": isSpike])
+          self.sensorEventSink?([
+            "type": "emf",
+            "value": magnitude,
+            "delta": delta,
+            "spike": isSpike,
+            "accuracy": "uncalibrated"
+          ])
         }
       }
-      log("Magnetometro CoreMotion avviato su background queue a 20 Hz")
-    } else if motionManager.isDeviceMotionAvailable {
-      motionManager.deviceMotionUpdateInterval = 0.05
-      motionManager.startDeviceMotionUpdates(using: .xArbitraryCorrectedZVertical, to: sensorQueue) { [weak self] motion, _ in
-        guard let self = self, let motion = motion else { return }
-        let field = motion.magneticField.field
-        let magnitude = sqrt(field.x*field.x + field.y*field.y + field.z*field.z)
-        if magnitude > 0 {
-          if self.emfBaseline < 0 {
-            self.emfBaseline = magnitude
-          }
-          let delta = abs(magnitude - self.emfBaseline)
-          let isSpike = delta > 25.0
-          DispatchQueue.main.async {
-            self.sensorEventSink?(["type": "emf", "value": magnitude, "delta": delta, "spike": isSpike])
-          }
-        }
-      }
-      log("Fallback su DeviceMotion magnetico avviato")
+      log("Magnetometro raw CoreMotion avviato su background queue a 20 Hz")
     } else {
       log("ATTENZIONE: Nessun sensore magnetico disponibile")
     }
@@ -430,6 +516,8 @@ import CoreMotion
     motionManager.stopMagnetometerUpdates()
     motionManager.stopDeviceMotionUpdates()
     motionManager.stopAccelerometerUpdates()
+    altimeter.stopRelativeAltitudeUpdates()
+    accelWarmupCount = 0
   }
 
   // ──────────────────────────────────────────────────────────────────
